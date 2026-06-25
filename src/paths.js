@@ -59,6 +59,13 @@ export function serverLogFile() {
   return path.join(stateDir(), "server.log");
 }
 
+// The per-server token file lives beside the state file rather than at a fixed env-derived
+// path, so the in-process server (which receives an explicit stateFile) and the CLI (which
+// derives it from the environment) always agree on its location.
+export function tokenFile(stateFilePath = stateFile()) {
+  return path.join(path.dirname(stateFilePath), "token");
+}
+
 export async function ensureStateDir() {
   await mkdir(stateDir(), { recursive: true });
 }
