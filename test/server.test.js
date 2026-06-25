@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { mkdtemp, mkdir, readFile, rm, writeFile } from "node:fs/promises";
+import http from "node:http";
 import { homedir, tmpdir } from "node:os";
 import path from "node:path";
 import test from "node:test";
@@ -691,6 +692,116 @@ test("chrome submits prompts queued during an in-flight submit", async () => {
   assert.match(js, /submitQueuedAgain = true/);
   assert.match(js, /const shouldSubmitAgain = submitQueuedAgain/);
   assert.match(js, /else if \(shouldSubmitAgain && queued\.length\) \{\n {6}submitQueued\(\)/);
+});
+
+// `fetch` (undici) silently drops a caller-supplied Host header, so DNS-rebinding scenarios -
+// where the TCP connection lands on loopback but the Host is attacker-controlled - have to be
+// driven through node:http, which lets us set Host explicitly. We always dial 127.0.0.1.
+/**
+ * @param {number} port
+ * @param {{ host?: string, method?: string, path?: string, body?: string }} [options]
+ */
+function rawRequest(port, { host, method = "GET", path: reqPath = "/health", body } = {}) {
+  return new Promise((resolve, reject) => {
+    const req = http.request(
+      { host: "127.0.0.1", port, path: reqPath, method, headers: host === undefined ? {} : { host } },
+      (res) => {
+        let data = "";
+        res.on("data", (chunk) => (data += chunk));
+        res.on("end", () => resolve({ status: res.statusCode, body: data }));
+      },
+    );
+    req.on("error", reject);
+    req.end(body);
+  });
+}
+
+test("a request with a foreign Host header is refused before any route runs", async () => {
+  const dir = await mkdtemp(path.join(tmpdir(), "lavish-serve-"));
+  const secret = path.join(dir, "secret.html");
+  await writeFile(secret, "<!doctype html><html><body>top secret</body></html>");
+  const server = await serve({ port: 0, stateFile: path.join(dir, "state.json"), version: "9.9.9-test" });
+  try {
+    // /health proves the gate runs ahead of routing; the session route is the actual file-read
+    // surface a rebinding page would target.
+    const health = await rawRequest(server.port, { host: "evil.example:1234" });
+    assert.equal(health.status, 403);
+
+    const open = await rawRequest(server.port, {
+      host: "evil.example:1234",
+      method: "POST",
+      path: "/api/sessions",
+      body: JSON.stringify({ file: secret }),
+    });
+    assert.equal(open.status, 403);
+    assert.doesNotMatch(open.body, /top secret/);
+  } finally {
+    await server.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("a request with a localhost Host header is allowed", async () => {
+  const dir = await mkdtemp(path.join(tmpdir(), "lavish-serve-"));
+  const server = await serve({ port: 0, stateFile: path.join(dir, "state.json"), version: "9.9.9-test" });
+  try {
+    const res = await rawRequest(server.port, { host: `localhost:${server.port}` });
+    assert.equal(res.status, 200);
+    assert.match(res.body, /"ok":true/);
+  } finally {
+    await server.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("a request with the bracketed IPv6 loopback Host header is allowed", async () => {
+  const dir = await mkdtemp(path.join(tmpdir(), "lavish-serve-"));
+  const server = await serve({ port: 0, stateFile: path.join(dir, "state.json"), version: "9.9.9-test" });
+  try {
+    const res = await rawRequest(server.port, { host: `[::1]:${server.port}` });
+    assert.equal(res.status, 200);
+  } finally {
+    await server.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("a request matching the configured link host is allowed", async () => {
+  const dir = await mkdtemp(path.join(tmpdir(), "lavish-serve-"));
+  const server = await serve({
+    port: 0,
+    stateFile: path.join(dir, "state.json"),
+    version: "9.9.9-test",
+    host: "127.0.0.1",
+    linkHost: "host.example",
+  });
+  try {
+    const allowed = await rawRequest(server.port, { host: `host.example:${server.port}` });
+    assert.equal(allowed.status, 200);
+    // A different name is still refused even though the link host is now permitted.
+    const refused = await rawRequest(server.port, { host: `other.example:${server.port}` });
+    assert.equal(refused.status, 403);
+  } finally {
+    await server.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("the Host allowlist is bypassed when bound to a wildcard address", async () => {
+  const dir = await mkdtemp(path.join(tmpdir(), "lavish-serve-"));
+  const server = await serve({
+    port: 0,
+    stateFile: path.join(dir, "state.json"),
+    version: "9.9.9-test",
+    host: "0.0.0.0",
+  });
+  try {
+    const res = await rawRequest(server.port, { host: "evil.example:1234" });
+    assert.equal(res.status, 200);
+  } finally {
+    await server.close();
+    await rm(dir, { recursive: true, force: true });
+  }
 });
 
 test("/health reports the server version so clients can detect upgrades", async () => {

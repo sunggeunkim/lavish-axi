@@ -8,7 +8,7 @@ import express from "express";
 
 import { createArtifactSdk, deriveLavishQueueKey, isNativeInteractiveControl } from "./artifact-sdk.js";
 import { injectLavishSdk } from "./html-transform.js";
-import { bindHost, hostForUrl, linkHost } from "./paths.js";
+import { bindHost, hostForUrl, IPV6_LOOPBACK_HOST, isWildcardBindHost, linkHost, LOOPBACK_HOST } from "./paths.js";
 import { canonicalFile, SessionStore, sessionKey } from "./session-store.js";
 
 const chromeClientUrl = new URL("./chrome-client.js", import.meta.url);
@@ -69,6 +69,31 @@ export async function serve({
   const writeLog = typeof log === "function" ? log : (line) => process.stderr.write(`${line}\n`);
   const logEvent = verbose ? (line) => writeLog(`[lavish] ${line}`) : null;
   let publicPort = port;
+
+  // Reject requests whose Host header isn't one we serve under, before any route can read or
+  // serve a local file. This is the primary defense against DNS rebinding: a page that rebinds
+  // its hostname to loopback still sends its own Host (e.g. evil.com), so it can't reach a
+  // server that only answers to the loopback/link authorities. Skipped for wildcard binds,
+  // where the operator has already accepted all-interface exposure (see isWildcardBindHost).
+  const enforceHostAllowlist = !isWildcardBindHost(host);
+  app.use((req, res, next) => {
+    if (!enforceHostAllowlist) {
+      next();
+      return;
+    }
+    // The bind host is included so the CLI's own control channel still reaches the server even
+    // when LAVISH_AXI_LINK_HOST advertises a different name than the address we bound on.
+    const allowed = new Set(
+      [LOOPBACK_HOST, IPV6_LOOPBACK_HOST, "localhost", linkHostName, host]
+        .filter(Boolean)
+        .map((name) => `${hostForUrl(name)}:${publicPort}`),
+    );
+    if (!req.headers.host || !allowed.has(req.headers.host)) {
+      res.status(403).json({ error: "forbidden host" });
+      return;
+    }
+    next();
+  });
 
   app.use(express.json({ limit: "2mb" }));
 
