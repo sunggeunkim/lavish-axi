@@ -1,4 +1,4 @@
-import { randomBytes } from "node:crypto";
+import { randomBytes, timingSafeEqual } from "node:crypto";
 import { chmod, mkdir, readFile, writeFile } from "node:fs/promises";
 import path from "node:path";
 
@@ -10,6 +10,15 @@ import { tokenFile } from "./paths.js";
 // a stale or guessed value never works.
 export function generateToken() {
   return randomBytes(32).toString("hex");
+}
+
+// Compare a presented token against the expected one in constant time so the gate can't leak
+// the secret through response-timing differences. Non-string and length-mismatched inputs fail.
+export function tokenMatches(provided, expected) {
+  if (typeof provided !== "string") return false;
+  const a = Buffer.from(provided);
+  const b = Buffer.from(expected);
+  return a.length === b.length && timingSafeEqual(a, b);
 }
 
 // Persist the token beside the state file with owner-only permissions so only the user who runs

@@ -10,7 +10,7 @@ import { createArtifactSdk, deriveLavishQueueKey, isNativeInteractiveControl } f
 import { injectLavishSdk } from "./html-transform.js";
 import { bindHost, hostForUrl, IPV6_LOOPBACK_HOST, isWildcardBindHost, linkHost, LOOPBACK_HOST } from "./paths.js";
 import { canonicalFile, SessionStore, sessionKey } from "./session-store.js";
-import { generateToken, writeToken } from "./token.js";
+import { generateToken, tokenMatches, writeToken } from "./token.js";
 
 const chromeClientUrl = new URL("./chrome-client.js", import.meta.url);
 const chromeCssUrl = new URL("./chrome.css", import.meta.url);
@@ -107,7 +107,7 @@ export async function serve({
   const token = generateToken();
   await writeToken(stateFile, token);
   const requireToken = (req, res, next) => {
-    if (req.headers["x-lavish-token"] !== token) {
+    if (!tokenMatches(req.headers["x-lavish-token"], token)) {
       res.status(403).json({ error: "forbidden" });
       return;
     }

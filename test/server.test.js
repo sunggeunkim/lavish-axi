@@ -564,7 +564,10 @@ test("send and end submits queued prompts before ending the session", async () =
 test("chrome only marks session ended after the end request succeeds", async () => {
   const js = await chromeClientSource();
 
-  assert.match(js, /const response = await fetch\("\/api\/" \+ key \+ "\/end", \{ method: "POST", headers: \{ \.\.\.authHeaders \} \}\)/);
+  assert.match(
+    js,
+    /const response = await fetch\("\/api\/" \+ key \+ "\/end", \{ method: "POST", headers: \{ \.\.\.authHeaders \} \}\)/,
+  );
   assert.match(js, /if \(!response\.ok\) throw new Error\("failed to end session"\)/);
   assert.match(js, /if \(!response\.ok\) throw new Error\("failed to end session"\);\n {2}ended = true/);
 });
