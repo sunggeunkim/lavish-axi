@@ -20,6 +20,13 @@ export function bindHost(env = process.env) {
   return env.LAVISH_AXI_HOST?.trim() || LOOPBACK_HOST;
 }
 
+// True when the bind address is a wildcard ("all interfaces"). The Host-header allowlist is
+// skipped for wildcard binds: the operator has opted into exposing this unauthenticated server
+// on every interface, and a Host check can't stop a direct same-network client anyway.
+export function isWildcardBindHost(host) {
+  return WILDCARD_BIND_LOOPBACK.has(host);
+}
+
 // Host the CLI uses to reach the server it spawned. A wildcard bind address can't be
 // dialed directly, so the local control channel falls back to loopback.
 export function clientHost(env = process.env) {
