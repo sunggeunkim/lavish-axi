@@ -7,6 +7,9 @@ const filePath = String(sessionData.file || "");
 const queueStorageKey = "lavish-axi:queued:" + key;
 const internalQueueKeyField = "_lavishQueueKey";
 const initialChat = Array.isArray(sessionData.initialChat) ? sessionData.initialChat : [];
+// The server gates /api/* on this per-server token, embedded in the page it served us.
+const token = String(sessionData.token || "");
+const authHeaders = token ? { "x-lavish-token": token } : {};
 
 const frame = /** @type {HTMLIFrameElement} */ (document.getElementById("artifact"));
 const annotationPills = /** @type {HTMLDivElement} */ (document.getElementById("annotationPills"));
@@ -327,7 +330,7 @@ async function submitQueuedOnce() {
   const prompts = queued.slice();
   const response = await fetch("/api/" + key + "/prompts", {
     method: "POST",
-    headers: { "content-type": "application/json" },
+    headers: { "content-type": "application/json", ...authHeaders },
     body: JSON.stringify({ prompts: prompts.map(stripInternalPromptFields), domSnapshot: pendingSnapshot }),
   });
   if (!response.ok) throw new Error("failed to submit queued prompts");
@@ -450,7 +453,7 @@ function initializeLayoutGate() {
 async function submitLayoutWarnings(layoutWarnings) {
   const response = await fetch("/api/" + key + "/layout-warnings", {
     method: "POST",
-    headers: { "content-type": "application/json" },
+    headers: { "content-type": "application/json", ...authHeaders },
     body: JSON.stringify({ layout_warnings: normalizeLayoutWarningsPayload(layoutWarnings) }),
   });
   if (!response.ok) throw new Error("failed to submit layout warnings");
@@ -458,7 +461,7 @@ async function submitLayoutWarnings(layoutWarnings) {
 
 async function endSession() {
   if (ended) return;
-  const response = await fetch("/api/" + key + "/end", { method: "POST" });
+  const response = await fetch("/api/" + key + "/end", { method: "POST", headers: { ...authHeaders } });
   if (!response.ok) throw new Error("failed to end session");
   ended = true;
   closeMenus();

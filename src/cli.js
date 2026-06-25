@@ -12,6 +12,7 @@ import { clientHost, defaultPort, ensureStateDir, hostForUrl, serverLogFile, sta
 import { findPlaybook, listPlaybooks, playbookIds, PLAYBOOK_ROUTER_HELP } from "./playbooks.js";
 import { serve } from "./server.js";
 import { canonicalFile, sessionKey, SessionStore } from "./session-store.js";
+import { readToken } from "./token.js";
 import { initDefaultTelemetry } from "./telemetry.js";
 
 const COMMANDS = new Set(["open", "poll", "end", "stop", "server", "playbook", "design", "setup"]);
@@ -167,7 +168,8 @@ async function openCommand(args) {
   const absolute = await canonicalFile(file);
   const noGate = args.includes("--no-gate");
   const baseUrl = await ensureServer({ forceRestart: shouldForceRestartForLocalBuild(process.argv[1] || "") });
-  const response = await postJson(`${baseUrl}/api/sessions`, { file: absolute, noGate });
+  const token = await readToken(stateFile());
+  const response = await postJson(`${baseUrl}/api/sessions`, { file: absolute, noGate }, token);
   if (shouldOpenBrowser(args, process.env)) {
     try {
       const open = (await import("open")).default;
@@ -190,9 +192,10 @@ async function pollCommand(args) {
   }
   const absolute = await canonicalFile(file);
   const baseUrl = await ensureServer();
+  const token = await readToken(stateFile());
   const agentReply = flagValue(args, "--agent-reply");
   if (agentReply) {
-    await postJson(`${baseUrl}/api/${sessionKey(absolute)}/agent-reply`, { text: agentReply });
+    await postJson(`${baseUrl}/api/${sessionKey(absolute)}/agent-reply`, { text: agentReply }, token);
   }
   const timeoutMs = flagValue(args, "--timeout-ms");
   const timeoutQuery = timeoutMs ? `&timeoutMs=${encodeURIComponent(timeoutMs)}` : "";
@@ -215,6 +218,7 @@ async function pollCommand(args) {
     const response = await fetchJson(`${baseUrl}/api/poll?file=${encodeURIComponent(absolute)}${timeoutQuery}`, {
       retries: 3,
       retryDelayMs: 500,
+      token,
     });
     return createPollOutput({ file: absolute, response });
   } finally {
@@ -302,7 +306,8 @@ async function endCommand(args) {
   }
   const absolute = await canonicalFile(file);
   const baseUrl = await ensureServer();
-  const response = await postJson(`${baseUrl}/api/end`, { file: absolute });
+  const token = await readToken(stateFile());
+  const response = await postJson(`${baseUrl}/api/end`, { file: absolute }, token);
   return { session: { file: absolute, status: response.status || "ended" } };
 }
 
@@ -333,7 +338,7 @@ export async function shutdownServerOnPort(
   if (!(await canControlServerOnPort(port, health, processMatchesLavish))) {
     return { server: { status: "not-lavish", port } };
   }
-  await shutdownRequester(baseUrl);
+  await shutdownRequester(baseUrl, await readToken(stateFile()));
   let freed = await portFreeWaiter(baseUrl, 3000);
   if (!freed && shouldKillProcessOnPort(currentVersion, health)) {
     portKiller(port);
@@ -422,8 +427,9 @@ async function ensureServer({ forceRestart = false } = {}) {
       ]);
     }
     // Stale server from an older release is squatting on the port. Ask it to shut down
-    // gracefully so the upgraded client doesn't keep handing users an old chrome.
-    await requestShutdown(baseUrl);
+    // gracefully so the upgraded client doesn't keep handing users an old chrome. A Fix-B server
+    // gates /shutdown on its token; pre-Fix-B servers ignore the extra header.
+    await requestShutdown(baseUrl, await readToken(stateFile()));
     const freed = await waitForPortFree(baseUrl, 2000);
     if (!freed) {
       // Pre-handshake servers (any release older than this change) don't expose /shutdown
@@ -493,9 +499,9 @@ async function fetchHealth(baseUrl) {
   }
 }
 
-async function requestShutdown(baseUrl) {
+async function requestShutdown(baseUrl, token = "") {
   try {
-    await fetch(`${baseUrl}/shutdown`, { method: "POST" });
+    await fetch(`${baseUrl}/shutdown`, { method: "POST", headers: token ? { "x-lavish-token": token } : {} });
   } catch {
     // Best effort. If the server died before answering, the port will free up on its own.
   }
@@ -593,11 +599,12 @@ export function createServerSpawnOptions(logFd = null) {
   };
 }
 
-export async function fetchJson(url, { retries = 0, retryDelayMs = 250 } = {}) {
+export async function fetchJson(url, { retries = 0, retryDelayMs = 250, token = "" } = {}) {
+  const init = token ? { headers: { "x-lavish-token": token } } : undefined;
   let response;
   for (let attempt = 0; attempt <= retries; attempt += 1) {
     try {
-      response = await fetch(url);
+      response = await fetch(url, init);
       break;
     } catch (error) {
       if (error instanceof AxiError) throw error;
@@ -617,12 +624,12 @@ export async function fetchJson(url, { retries = 0, retryDelayMs = 250 } = {}) {
   }
 }
 
-async function postJson(url, body) {
+async function postJson(url, body, token = "") {
   let response;
   try {
     response = await fetch(url, {
       method: "POST",
-      headers: { "content-type": "application/json" },
+      headers: { "content-type": "application/json", ...(token ? { "x-lavish-token": token } : {}) },
       body: JSON.stringify(body),
     });
   } catch {

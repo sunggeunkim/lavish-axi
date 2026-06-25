@@ -5,7 +5,7 @@ import vm from "node:vm";
 
 const sourceUrl = new URL("../src/chrome-client.js", import.meta.url);
 
-/** @typedef {{ key: string, file: string, layoutGateEnabled?: boolean, layoutGateMaxHoldMs?: number }} HarnessSessionData */
+/** @typedef {{ key: string, file: string, token?: string, layoutGateEnabled?: boolean, layoutGateMaxHoldMs?: number }} HarnessSessionData */
 /** @type {HarnessSessionData} */
 const defaultSessionData = { key: "abc", file: "/tmp/artifact.html" };
 
@@ -262,6 +262,23 @@ test("chrome client posts layout warnings from the artifact iframe", async () =>
       },
     ],
   });
+});
+
+test("chrome client sends the per-server token on its API requests", async () => {
+  const posts = [];
+  const chrome = await createChromeHarness({
+    sessionData: { key: "abc", file: "/tmp/artifact.html", token: "tok-123" },
+    fetchImpl: async (url, init) => {
+      posts.push({ url, headers: init.headers });
+      return { ok: true };
+    },
+  });
+
+  chrome.sendFrameMessage({ type: "lavish:layoutWarnings", layout_warnings: [] });
+  await flushPromises();
+
+  assert.equal(posts[0].url, "/api/abc/layout-warnings");
+  assert.equal(posts[0].headers["x-lavish-token"], "tok-123");
 });
 
 test("chrome client registers message listener before loading the artifact iframe", async () => {

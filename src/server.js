@@ -10,6 +10,7 @@ import { createArtifactSdk, deriveLavishQueueKey, isNativeInteractiveControl } f
 import { injectLavishSdk } from "./html-transform.js";
 import { bindHost, hostForUrl, IPV6_LOOPBACK_HOST, isWildcardBindHost, linkHost, LOOPBACK_HOST } from "./paths.js";
 import { canonicalFile, SessionStore, sessionKey } from "./session-store.js";
+import { generateToken, tokenMatches, writeToken } from "./token.js";
 
 const chromeClientUrl = new URL("./chrome-client.js", import.meta.url);
 const chromeCssUrl = new URL("./chrome.css", import.meta.url);
@@ -97,6 +98,23 @@ export async function serve({
 
   app.use(express.json({ limit: "2mb" }));
 
+  // Per-server secret guarding the write/control surface as defense-in-depth: even a
+  // same-origin page that was never handed the token cannot drive these endpoints. The browser
+  // chrome reads the token from the page the server served it; the CLI reads it from an
+  // owner-only file. The read-only artifact and event routes stay behind the Host check and the
+  // unguessable session key instead, so the sandboxed iframe's tokenless sub-resource requests
+  // keep working.
+  const token = generateToken();
+  await writeToken(stateFile, token);
+  const requireToken = (req, res, next) => {
+    if (!tokenMatches(req.headers["x-lavish-token"], token)) {
+      res.status(403).json({ error: "forbidden" });
+      return;
+    }
+    next();
+  };
+  app.use("/api", requireToken);
+
   app.get("/health", (req, res) => {
     res.json({ ok: true, app: "lavish-axi", version });
   });
@@ -106,7 +124,7 @@ export async function serve({
     shutdownResolve = resolve;
   });
 
-  app.post("/shutdown", (req, res) => {
+  app.post("/shutdown", requireToken, (req, res) => {
     res.json({ status: "shutting-down" });
     // Defer until after the response flushes so the client gets confirmation.
     setImmediate(shutdown);
@@ -284,7 +302,9 @@ export async function serve({
         return;
       }
       await watchSession(session, watchers, events, logEvent);
-      res.type("html").send(createChromeHtml(session, { layoutGateEnabled: shouldEnableLayoutGate(req.query || {}) }));
+      res
+        .type("html")
+        .send(createChromeHtml(session, { layoutGateEnabled: shouldEnableLayoutGate(req.query || {}), token }));
     } catch (error) {
       next(error);
     }
@@ -493,6 +513,7 @@ export async function serve({
 
   return {
     port: httpServer.address().port,
+    token,
     close: async () => {
       shutdown();
       await done;
@@ -701,12 +722,13 @@ function normalizeFlagValue(value) {
   return value === undefined || value === null ? "" : String(value).trim().toLowerCase();
 }
 
-export function createChromeHtml(session, { layoutGateEnabled = true } = {}) {
+export function createChromeHtml(session, { layoutGateEnabled = true, token = "" } = {}) {
   const sessionJson = jsonScript({
     key: session.key,
     file: session.file,
     initialChat: session.chat || [],
     layoutGateEnabled,
+    token,
   });
   const { head: pathHead, tail: pathTail } = displayPathParts(session.file);
   const bodyClass = layoutGateEnabled ? "lavish layout-gate-active" : "lavish";

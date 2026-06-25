@@ -1,9 +1,12 @@
 import assert from "node:assert/strict";
-import { mkdtemp, mkdir, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, mkdir, readFile, rm, stat, writeFile } from "node:fs/promises";
 import http from "node:http";
 import { homedir, tmpdir } from "node:os";
 import path from "node:path";
 import test from "node:test";
+
+import { tokenFile } from "../src/paths.js";
+import { readToken } from "../src/token.js";
 
 import {
   createChromeHtml,
@@ -13,9 +16,42 @@ import {
   resolveArtifactAsset,
   resolveIdleTimeoutMs,
   resolveWatchTarget,
-  serve,
+  serve as serveImpl,
 } from "../src/server.js";
 import { canonicalFile, sessionKey } from "../src/session-store.js";
+
+// Fix B gates /api/* and /shutdown on the per-server token. Rather than thread it through every
+// call, the in-process test client mirrors the real chrome/CLI: serve() records each server's
+// token by port, and fetch() attaches x-lavish-token on those routes automatically. Use
+// rawFetch to exercise the tokenless rejection paths.
+const rawFetch = globalThis.fetch;
+const serverTokensByPort = new Map();
+
+/** @param {Parameters<typeof serveImpl>[0]} options */
+async function serve(options) {
+  const server = await serveImpl(options);
+  serverTokensByPort.set(server.port, server.token);
+  return server;
+}
+
+/**
+ * @param {any} input
+ * @param {any} [init]
+ */
+function fetch(input, init = {}) {
+  try {
+    const url = new URL(typeof input === "string" ? input : input.url);
+    const needsToken = url.pathname.startsWith("/api/") || url.pathname === "/shutdown";
+    const token = serverTokensByPort.get(Number(url.port));
+    const alreadySet = Boolean(init.headers && init.headers["x-lavish-token"]);
+    if (needsToken && token && !alreadySet) {
+      init = { ...init, headers: { ...(init.headers || {}), "x-lavish-token": token } };
+    }
+  } catch {
+    // Non-URL input - fall through to the real fetch unchanged.
+  }
+  return rawFetch(input, init);
+}
 
 async function chromeClientSource() {
   return readFile(new URL("../src/chrome-client.js", import.meta.url), "utf8");
@@ -528,7 +564,10 @@ test("send and end submits queued prompts before ending the session", async () =
 test("chrome only marks session ended after the end request succeeds", async () => {
   const js = await chromeClientSource();
 
-  assert.match(js, /const response = await fetch\("\/api\/" \+ key \+ "\/end", \{ method: "POST" \}\)/);
+  assert.match(
+    js,
+    /const response = await fetch\("\/api\/" \+ key \+ "\/end", \{ method: "POST", headers: \{ \.\.\.authHeaders \} \}\)/,
+  );
   assert.match(js, /if \(!response\.ok\) throw new Error\("failed to end session"\)/);
   assert.match(js, /if \(!response\.ok\) throw new Error\("failed to end session"\);\n {2}ended = true/);
 });
@@ -798,6 +837,96 @@ test("the Host allowlist is bypassed when bound to a wildcard address", async ()
   try {
     const res = await rawRequest(server.port, { host: "evil.example:1234" });
     assert.equal(res.status, 200);
+  } finally {
+    await server.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("POST /api/sessions is refused without the per-server token", async () => {
+  const dir = await mkdtemp(path.join(tmpdir(), "lavish-serve-"));
+  const artifact = path.join(dir, "artifact.html");
+  await writeFile(artifact, "<!doctype html><html><body></body></html>");
+  const server = await serve({ port: 0, stateFile: path.join(dir, "state.json"), version: "9.9.9-test" });
+  try {
+    const base = `http://127.0.0.1:${server.port}`;
+    const body = JSON.stringify({ file: artifact });
+
+    const noToken = await rawFetch(`${base}/api/sessions`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body,
+    });
+    assert.equal(noToken.status, 403);
+
+    const withToken = await fetch(`${base}/api/sessions`, {
+      method: "POST",
+      headers: { "content-type": "application/json", "x-lavish-token": server.token },
+      body,
+    });
+    assert.equal(withToken.status, 200);
+  } finally {
+    await server.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("POST /shutdown is refused without the per-server token", async () => {
+  const dir = await mkdtemp(path.join(tmpdir(), "lavish-serve-"));
+  const server = await serve({ port: 0, stateFile: path.join(dir, "state.json"), version: "9.9.9-test" });
+  try {
+    const base = `http://127.0.0.1:${server.port}`;
+
+    const refused = await rawFetch(`${base}/shutdown`, { method: "POST" });
+    assert.equal(refused.status, 403);
+    // The tokenless attempt must not have taken the server down.
+    const health = await fetch(`${base}/health`);
+    assert.equal(health.status, 200);
+
+    const accepted = await fetch(`${base}/shutdown`, {
+      method: "POST",
+      headers: { "x-lavish-token": server.token },
+    });
+    assert.equal(accepted.status, 200);
+  } finally {
+    await server.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("the chrome page embeds the per-server token for the browser", async () => {
+  const dir = await mkdtemp(path.join(tmpdir(), "lavish-serve-"));
+  const artifact = path.join(dir, "artifact.html");
+  await writeFile(artifact, "<!doctype html><html><body></body></html>");
+  const server = await serve({ port: 0, stateFile: path.join(dir, "state.json"), version: "9.9.9-test" });
+  try {
+    const base = `http://127.0.0.1:${server.port}`;
+    const open = await fetch(`${base}/api/sessions`, {
+      method: "POST",
+      headers: { "content-type": "application/json", "x-lavish-token": server.token },
+      body: JSON.stringify({ file: artifact }),
+    });
+    const { url } = await open.json();
+    // The chrome page itself is not token-gated - it is how the browser obtains the token.
+    const chrome = await (await fetch(url)).text();
+    assert.match(chrome, new RegExp(`"token":"${server.token}"`));
+  } finally {
+    await server.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("serve writes the token to an owner-only file beside the state file", async () => {
+  const dir = await mkdtemp(path.join(tmpdir(), "lavish-serve-"));
+  const stateFilePath = path.join(dir, "state.json");
+  const server = await serve({ port: 0, stateFile: stateFilePath, version: "9.9.9-test" });
+  try {
+    const stored = await readToken(stateFilePath);
+    assert.equal(stored, server.token);
+    if (process.platform !== "win32") {
+      const mode = (await stat(tokenFile(stateFilePath))).mode & 0o777;
+      assert.equal(mode, 0o600);
+    }
   } finally {
     await server.close();
     await rm(dir, { recursive: true, force: true });

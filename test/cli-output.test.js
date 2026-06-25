@@ -465,7 +465,7 @@ test("spawned poll announces the wait on stderr and leaves re-run guidance when 
   try {
     const sessionResponse = await fetch(`http://127.0.0.1:${server.port}/api/sessions`, {
       method: "POST",
-      headers: { "content-type": "application/json" },
+      headers: { "content-type": "application/json", "x-lavish-token": server.token },
       body: JSON.stringify({ file: artifact }),
     });
     assert.ok(sessionResponse.ok, "session opens");
@@ -801,6 +801,25 @@ test("fetchJson retries transient connection failures", async () => {
   }
 });
 
+test("fetchJson sends the per-server token when one is provided", async () => {
+  let received = "absent";
+  const server = createServer((req, res) => {
+    received = String(req.headers["x-lavish-token"] ?? "absent");
+    res.writeHead(200, { "content-type": "application/json" });
+    res.end(JSON.stringify({ status: "waiting" }));
+  });
+
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", () => resolve()));
+  try {
+    const address = server.address();
+    if (!address || typeof address === "string") throw new Error("test server did not bind to a TCP port");
+    await fetchJson(`http://127.0.0.1:${address.port}/api/poll`, { token: "tok-xyz" });
+    assert.equal(received, "tok-xyz");
+  } finally {
+    await new Promise((resolve) => server.close(resolve));
+  }
+});
+
 test("fetchJson reports interrupted response body failures without retrying", async () => {
   let requests = 0;
   const server = createServer((req, res) => {
@@ -832,6 +851,10 @@ test("fetchJson reports interrupted response body failures without retrying", as
 
 test("stop command shuts down the running server on the configured port", async () => {
   const dir = await mkdtemp(`${os.tmpdir()}/lavish-axi-stop-test-`);
+  // The CLI reads the token from its env-derived state dir; in production it shares that env
+  // with the server it spawned, so point both at the same dir here.
+  const previousStateDir = process.env.LAVISH_AXI_STATE_DIR;
+  process.env.LAVISH_AXI_STATE_DIR = dir;
   const server = await serve({ port: 0, stateFile: `${dir}/state.json`, version: "9.9.9-test" });
   try {
     const output = await stopCommand(["--port", String(server.port)]);
@@ -839,6 +862,8 @@ test("stop command shuts down the running server on the configured port", async 
     await server.done;
     await assert.rejects(() => fetch(`http://127.0.0.1:${server.port}/health`), /fetch failed|ECONNREFUSED/);
   } finally {
+    if (previousStateDir === undefined) delete process.env.LAVISH_AXI_STATE_DIR;
+    else process.env.LAVISH_AXI_STATE_DIR = previousStateDir;
     await server.close();
     await rm(dir, { force: true, recursive: true });
   }
